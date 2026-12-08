@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CDR Pattern Reader</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #fff; --ink: #1d2330; --muted: #6b7385; --line: #e2e5eb;
+    --accent: #2563eb; --accent-soft: #e8efff; --fill: #cfe0fb; --cut: #2563eb; --sew: #dc2626;
+    --ok: #15803d; --warn: #b45309;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC",
+      "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  }
+  header {
+    display: flex; align-items: center; gap: 12px; padding: 14px 24px;
+    background: var(--panel); border-bottom: 1px solid var(--line);
+  }
+  header h1 { font-size: 18px; margin: 0; font-weight: 650; }
+  .pill { font-size: 12px; padding: 2px 10px; border-radius: 99px; background: #eef0f4; color: var(--muted); }
+  .pill.full { background: #e7f6ec; color: var(--ok); }
+  .pill.preview { background: #fdf3e3; color: var(--warn); }
+  header .public { margin-left: auto; font-size: 12px; color: var(--muted); }
+  main { max-width: 1400px; margin: 0 auto; padding: 20px 24px 60px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 16px; align-items: stretch; }
+  #drop {
+    flex: 1 1 380px; border: 2px dashed #c4cad6; border-radius: 10px; background: var(--panel);
+    padding: 28px; text-align: center; cursor: pointer; transition: border-color .15s, background .15s;
+  }
+  #drop.over { border-color: var(--accent); background: var(--accent-soft); }
+  #drop strong { display: block; font-size: 15px; margin-bottom: 4px; }
+  #drop span { color: var(--muted); }
+  .side { display: flex; flex-direction: column; gap: 10px; min-width: 220px; }
+  label.dpi { display: flex; align-items: center; gap: 8px; color: var(--muted); }
+  select, button {
+    font: inherit; padding: 7px 12px; border-radius: 7px; border: 1px solid var(--line); background: var(--panel); color: var(--ink);
+  }
+  button { cursor: pointer; }
+  button:not(:disabled):hover { border-color: var(--accent); color: var(--accent); }
+  button:disabled { opacity: .45; cursor: default; }
+  #status { margin: 16px 0 0; color: var(--muted); min-height: 21px; }
+  #status.err { color: var(--sew); }
+  .spinner { display: inline-block; width: 12px; height: 12px; border: 2px solid #c4cad6; border-top-color: var(--accent);
+    border-radius: 50%; animation: spin .8s linear infinite; vertical-align: -1px; margin-right: 6px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin: 20px 0; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .card .k { color: var(--muted); font-size: 12px; }
+  .card .v { font-size: 20px; font-weight: 600; margin-top: 2px; word-break: break-word; }
+  .notes { background: #fffbeb; border: 1px solid #f3e2b3; border-radius: 10px; padding: 10px 14px 10px 30px; margin: 0 0 20px; }
+  .notes li { margin: 3px 0; }
+  h2 { font-size: 15px; margin: 26px 0 10px; }
+  .scroll { overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { padding: 8px 10px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+  th { background: #fafbfc; font-weight: 600; font-size: 13px; white-space: nowrap; position: sticky; top: 0; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  table.grid td { min-width: 160px; }
+  table.grid th.size { position: sticky; left: 0; background: #fafbfc; z-index: 1; }
+  .piece { cursor: zoom-in; border-radius: 8px; padding: 4px; }
+  .piece:hover { background: var(--accent-soft); }
+  .piece svg { display: block; width: 140px; height: 140px; margin: 0 auto; }
+  .meta { font-size: 12px; color: var(--muted); text-align: center; }
+  .meta a { color: var(--accent); text-decoration: none; margin: 0 3px; }
+  svg .cut { fill: var(--fill); stroke: var(--cut); stroke-width: 1.2; vector-effect: non-scaling-stroke; }
+  svg .sew { fill: none; stroke: var(--sew); stroke-width: 1; stroke-dasharray: 4 3; vector-effect: non-scaling-stroke; }
+  dialog { border: none; border-radius: 12px; padding: 0; width: min(92vw, 900px); max-height: 92vh; }
+  dialog::backdrop { background: rgba(20, 24, 33, .55); }
+  .modal-head { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--line); }
+  .modal-body { padding: 16px; }
+  .modal-body svg { width: 100%; height: 70vh; }
+  .thumb { max-width: 100%; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
+  .hint { color: var(--muted); }
+  code { background: #eef0f4; padding: 1px 5px; border-radius: 4px; }
+  @media (max-width: 640px) {
+    header, main { padding-left: 16px; padding-right: 16px; }
+    header .public { display: none; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>CDR Pattern Reader</h1>
+  <span id="mode" class="pill">checking…</span>
+  <span class="public">Public tool — uploaded files are processed in a temp folder and deleted right after.</span>
+</header>
+<main>
+  <div class="controls">
+    <div id="drop" tabindex="0" role="button" aria-label="Choose a .cdr file">
+      <strong>Drop a CorelDRAW pattern file (.cdr) here</strong>
+      <span>or click to choose a file</span>
+      <input id="file" type="file" accept=".cdr" hidden>
+    </div>
+    <div class="side">
+      <label class="dpi">Mask DPI
+        <select id="dpi"><option>72</option><option>100</option><option>150</option><option>300</option></select>
+      </label>
+      <button id="dlZip" disabled>Download all (ZIP)</button>
+      <button id="dlManifest" disabled>Download manifest.json</button>
+    </div>
+  </div>
+  <div id="status"></div>
+  <div id="out"></div>
+</main>
+
+<dialog id="zoom">
+  <div class="modal-head"><strong id="zoomTitle"></strong><button id="zoomClose">Close</button></div>
+  <div class="modal-body" id="zoomBody"></div>
+</dialog>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const SVGNS = "http://www.w3.org/2000/svg";
+const SIZE_ORDER = ["XXS", "XS", "S", "M", "L", "XL", "XXL", "2XL", "XXXL", "3XL", "4XL", "5XL", "6XL"];
+const sizeKey = (s) => {
+  const u = String(s).toUpperCase(), a = { "2XL": "XXL", "3XL": "XXXL" }[u] || u, i = SIZE_ORDER.indexOf(a);
+  return i >= 0 ? i : (/^\d+$/.test(u) ? 100 + +u : 1000);
+};
+let mode = "preview", result = null, piecesById = {};
+
+function setStatus(html, err) { $("status").innerHTML = html; $("status").className = err ? "err" : ""; }
+
+async function detectMode() {
+  if (location.protocol.startsWith("http")) {
+    try {
+      const r = await fetch("api/health", { cache: "no-store" });
+      const j = await r.json();
+      if (j.ok) mode = "full";
+      else setStatus("Server is running but <code>cdr2xhtml</code> (libcdr) is not on its PATH — on Ubuntu: <code>apt install libcdr-tools</code>. Using preview mode.", true);
+    } catch (e) { /* no server: preview */ }
+  }
+  const pill = $("mode");
+  pill.textContent = mode === "full" ? "Full mode" : "Preview mode";
+  pill.className = "pill " + mode;
+  if (mode === "preview" && !$("status").textContent) {
+    setStatus("Preview mode: only CAD text labels and the thumbnail are read in the browser. " +
+      "For full vector extraction run <code>python3 server.py</code> and open <code>http://127.0.0.1:8000</code>.");
+  }
+}
+
+// ---------- file input
+const drop = $("drop"), fileInput = $("file");
+drop.addEventListener("click", () => fileInput.click());
+drop.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fileInput.click(); } });
+drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
+drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+drop.addEventListener("drop", (e) => {
+  e.preventDefault(); drop.classList.remove("over");
+  if (e.dataTransfer.files[0]) handleFile(e.dataTransfer.files[0]);
+});
+fileInput.addEventListener("change", () => { if (fileInput.files[0]) handleFile(fileInput.files[0]); fileInput.value = ""; });
+
+async function handleFile(file) {
+  if (!/\.cdr$/i.test(file.name)) return setStatus("Please choose a .cdr file.", true);
+  result = null; $("out").innerHTML = ""; $("dlZip").disabled = $("dlManifest").disabled = true;
+  try {
+    if (mode === "full") await runFull(file); else await runPreview(file);
+  } catch (e) {
+    setStatus("Error: " + esc(e.message || e), true);
+  }
+}
+
+// ---------- full mode
+async function runFull(file) {
+  const t0 = performance.now();
+  setStatus(`<span class="spinner"></span>Uploading and reading <b>${esc(file.name)}</b> (${(file.size / 1e6).toFixed(1)} MB)… large files can take a minute.`);
+  const r = await fetch("api/extract", {
+    method: "POST", body: file,
+    headers: { "X-Filename": encodeURIComponent(file.name), "X-Dpi": $("dpi").value, "Content-Type": "application/octet-stream" },
+  });
+  let j;
+  try { j = await r.json(); } catch (e) { throw new Error(`server returned HTTP ${r.status}`); }
+  if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+  result = j;
+  $("dlZip").disabled = $("dlManifest").disabled = false;
+  setStatus(`Read <b>${esc(file.name)}</b> in ${((performance.now() - t0) / 1000).toFixed(1)} s.`);
+  renderFull(j);
+}
+
+function pieceSvg(p, cls) {
+  const doc = new DOMParser().parseFromString(p.svg, "image/svg+xml");
+  const src = doc.documentElement;
+  const svg = document.createElementNS(SVGNS, "svg");
+  svg.setAttribute("viewBox", src.getAttribute("viewBox") || "0 0 100 100");
+  svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
+  if (cls) svg.setAttribute("class", cls);
+  for (const [id, c] of [["cut_line", "cut"], ["sew_line", "sew"]]) {
+    const el = doc.getElementById(id) || src.querySelector(`#${id}`);
+    if (!el) continue;
+    const path = document.createElementNS(SVGNS, "path");
+    path.setAttribute("d", el.getAttribute("d"));
+    path.setAttribute("class", c);
+    svg.appendChild(path);
+  }
+  return svg;
+}
+
+const fmt = (v, d = 1) => (v == null ? "–" : Number(v).toFixed(d));
+const colKey = (p) => `${p.part}\u0000${p.category ?? ""}`;
+const colLabel = (p) => p.part + (p.category != null ? ` (cat ${p.category})` : "");
+
+function dataUrl(p, kind) {
+  return kind === "svg" ? "data:image/svg+xml;charset=utf-8," + encodeURIComponent(p.svg)
+                        : "data:image/png;base64," + p.mask_png_b64;
+}
+function fileBase(path) { return String(path).split("/").pop(); }
+
+function renderFull(m) {
+  piecesById = {};
+  m.pieces.forEach((p) => (piecesById[p.id] = p));
+  const s = m.stats || {}, seam = s.seam_allowance_mm_range;
+  const out = $("out");
+  out.innerHTML = `
+    <div class="cards">
+      <div class="card"><div class="k">Pieces</div><div class="v">${esc(s.pieces)}</div></div>
+      <div class="card"><div class="k">Sizes</div><div class="v">${esc((s.sizes || []).join(" · "))}</div></div>
+      <div class="card"><div class="k">Piece types</div><div class="v">${esc(s.piece_types)}</div></div>
+      <div class="card"><div class="k">Seam allowance</div><div class="v">${seam ? esc(fmt(seam[0]) + "–" + fmt(seam[1]) + " mm") : "–"}</div></div>
+      <div class="card"><div class="k">Reading mode</div><div class="v">${esc(m.mode)}</div></div>
+    </div>
+    ${(m.notes || []).length ? `<ul class="notes">${m.notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}
+    <h2>Pieces by size</h2><div class="scroll" id="gridWrap"></div>
+    <h2>All pieces</h2><div class="scroll" id="listWrap"></div>`;
+
+  // grid: rows = sizes, columns = part (cat N)
+  const cols = [], seen = new Set();
+  [...m.pieces].sort((a, b) => String(a.category ?? "").localeCompare(String(b.category ?? "")) || a.part.localeCompare(b.part))
+    .forEach((p) => { const k = colKey(p); if (!seen.has(k)) { seen.add(k); cols.push({ k, label: colLabel(p) }); } });
+  const sizes = [...new Set(m.pieces.map((p) => p.size))].sort((a, b) => sizeKey(a) - sizeKey(b) || a.localeCompare(b));
+  const table = document.createElement("table");
+  table.className = "grid";
+  table.innerHTML = `<thead><tr><th class="size">Size</th>${cols.map((c) => `<th>${esc(c.label)}</th>`).join("")}</tr></thead>`;
+  const tb = document.createElement("tbody");
+  for (const size of sizes) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<th class="size">${esc(size)}</th>`;
+    for (const c of cols) {
+      const td = document.createElement("td");
+      for (const p of m.pieces.filter((p) => p.size === size && colKey(p) === c.k)) {
+        const div = document.createElement("div");
+        div.className = "piece";
+        div.dataset.id = p.id;
+        div.title = "Click to zoom";
+        div.appendChild(pieceSvg(p));
+        const meta = document.createElement("div");
+        meta.className = "meta";
+        meta.innerHTML = `${esc(fmt(p.width_mm))} × ${esc(fmt(p.height_mm))} mm · ×${esc(p.quantity)}<br>
+          seam ${esc(fmt(p.seam_allowance_mm_median))} mm ·
+          <a href="${dataUrl(p, "svg")}" download="${esc(fileBase(p.files.svg))}">SVG</a>
+          <a href="${dataUrl(p, "png")}" download="${esc(fileBase(p.files.mask_png))}">PNG</a>`;
+        div.appendChild(meta);
+        td.appendChild(div);
+      }
+      tr.appendChild(td);
+    }
+    tb.appendChild(tr);
+  }
+  table.appendChild(tb);
+  $("gridWrap").appendChild(table);
+  table.addEventListener("click", (e) => {
+    if (e.target.closest("a")) return;
+    const d = e.target.closest(".piece");
+    if (d) openZoom(piecesById[d.dataset.id]);
+  });
+
+  // full list
+  const rows = m.pieces.map((p) => {
+    const sh = p.shrinkage_candidate;
+    return `<tr>
+      <td>${esc(p.id)}</td><td>${esc(p.garment)}</td><td>${esc(p.part)}</td><td>${esc(p.size)}</td>
+      <td class="num">${esc(p.quantity)}</td><td>${esc(p.category)}</td>
+      <td class="num">${esc(fmt(p.width_mm))}</td><td class="num">${esc(fmt(p.height_mm))}</td>
+      <td class="num">${esc(fmt(p.area_cm2))}</td><td class="num">${esc(fmt(p.seam_allowance_mm_median))}</td>
+      <td class="num">${esc(p.marks)}</td>
+      <td>${sh ? esc(`H ${sh.horizontal_pct ?? "–"}% / V ${sh.vertical_pct ?? "–"}%`) : "–"}</td>
+      <td><a href="${dataUrl(p, "svg")}" download="${esc(fileBase(p.files.svg))}">SVG</a>
+          <a href="${dataUrl(p, "png")}" download="${esc(fileBase(p.files.mask_png))}">PNG</a></td></tr>`;
+  }).join("");
+  $("listWrap").innerHTML = `<table><thead><tr><th>ID</th><th>Garment</th><th>Part</th><th>Size</th><th>Qty</th>
+    <th>Category</th><th>Width mm</th><th>Height mm</th><th>Area cm²</th><th>Seam mm</th><th>Marks</th>
+    <th>Shrinkage (candidate)</th><th>Files</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+function openZoom(p) {
+  $("zoomTitle").textContent = `${p.part} · ${p.size} — ${fmt(p.width_mm)} × ${fmt(p.height_mm)} mm`;
+  const body = $("zoomBody");
+  body.replaceChildren(pieceSvg(p));
+  $("zoom").showModal();
+}
+$("zoomClose").addEventListener("click", () => $("zoom").close());
+$("zoom").addEventListener("click", (e) => { if (e.target === $("zoom")) $("zoom").close(); });
+
+// ---------- downloads
+function download(blob, name) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+const stem = () => (result?.source || "pattern").replace(/\.cdr$/i, "");
+$("dlZip").addEventListener("click", () => {
+  if (!result?.zip_b64) return;
+  const bin = atob(result.zip_b64), u = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  download(new Blob([u], { type: "application/zip" }), stem() + "_pieces.zip");
+});
+$("dlManifest").addEventListener("click", () => {
+  if (!result) return;
+  const { zip_b64, ...m } = result;
+  m.pieces = m.pieces.map(({ svg, mask_png_b64, ...p }) => p);
+  download(new Blob([JSON.stringify(m, null, 2)], { type: "application/json" }), "manifest.json");
+});
+
+// ---------- preview mode (no server)
+async function runPreview(file) {
+  if (typeof JSZip === "undefined") throw new Error("JSZip could not be loaded (offline?)");
+  setStatus(`<span class="spinner"></span>Reading labels from <b>${esc(file.name)}</b>…`);
+  const zip = await JSZip.loadAsync(file);
+  const info = zip.file("META-INF/textinfo.xml");
+  const thumb = zip.file("previews/thumbnail.png");
+  const streams = [];
+  if (info) {
+    const xml = new DOMParser().parseFromString(await info.async("string"), "application/xml");
+    for (const ts of xml.getElementsByTagName("TextStream")) {
+      streams.push([...ts.getElementsByTagName("TextRun")].map((r) => r.textContent).join("").trim());
+    }
+  }
+  // group sequential CAD label lines into records
+  const recs = [];
+  let cur = null;
+  for (const t of streams) {
+    let mm;
+    if ((mm = t.match(/^Piece\s*Name\s*[:：]\s*(.+)$/i))) {
+      const parts = mm[1].split(".").map((x) => x.trim());
+      cur = { name: mm[1], garment: parts[0], part: parts.length >= 3 ? parts.slice(1, -1).join(".") : (parts[1] || ""),
+              size: parts.length >= 3 ? parts[parts.length - 1] : "", qty: "", cat: "", ann: "" };
+      recs.push(cur);
+    } else if (cur && (mm = t.match(/^Size\s*[:：]\s*(.+)$/i))) { cur.size = cur.size || mm[1]; }
+    else if (cur && (mm = t.match(/^Quantity\s*[:：]\s*(\d+)/i))) { cur.qty = mm[1]; }
+    else if (cur && (mm = t.match(/^Category\s*[:：]\s*(\S+)/i))) { cur.cat = mm[1]; }
+    else if (cur && (mm = t.match(/^Annotation\s*[:：]\s*(.*)$/i))) { cur.ann = mm[1]; }
+  }
+  const sizes = [...new Set(recs.map((r) => r.size))].sort((a, b) => sizeKey(a) - sizeKey(b));
+  const parts = [...new Set(recs.map((r) => r.part))];
+  setStatus(`Preview of <b>${esc(file.name)}</b>: ${recs.length} labelled piece(s) found in the text.`);
+  $("out").innerHTML = `
+    <ul class="notes"><li>Preview mode reads only the CAD text labels and the embedded thumbnail. Outlines, sizes in mm,
+      seam allowance and masks need the server: install <code>libcdr-tools</code>, run <code>python3 server.py</code>,
+      then open <code>http://127.0.0.1:8000</code>.</li>
+      ${recs.length ? "" : "<li>No 'Piece Name' labels found — this file probably has outlines only (the server's fallback mode handles that).</li>"}</ul>
+    <div class="cards">
+      <div class="card"><div class="k">Labelled pieces</div><div class="v">${recs.length}</div></div>
+      <div class="card"><div class="k">Sizes</div><div class="v">${esc(sizes.join(" · ") || "–")}</div></div>
+      <div class="card"><div class="k">Parts</div><div class="v">${esc(parts.join(" · ") || "–")}</div></div>
+      <div class="card"><div class="k">Reading mode</div><div class="v">preview</div></div>
+    </div>
+    ${thumb ? `<h2>Thumbnail</h2><img class="thumb" id="thumbImg" alt="Embedded thumbnail">` : ""}
+    ${recs.length ? `<h2>CAD labels</h2><div class="scroll"><table><thead><tr><th>Garment</th><th>Part</th><th>Size</th>
+      <th>Qty</th><th>Category</th><th>Annotation (shrinkage candidate)</th></tr></thead><tbody>
+      ${recs.map((r) => `<tr><td>${esc(r.garment)}</td><td>${esc(r.part)}</td><td>${esc(r.size)}</td>
+        <td class="num">${esc(r.qty)}</td><td>${esc(r.cat)}</td><td>${esc(r.ann)}</td></tr>`).join("")}
+      </tbody></table></div>` : ""}`;
+  if (thumb) $("thumbImg").src = URL.createObjectURL(await thumb.async("blob"));
+}
+
+detectMode();
+</script>
+</body>
+</html>
