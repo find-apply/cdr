@@ -47,7 +47,7 @@ examples on the page and are **publicly downloadable** at `/samples/<name>`. Res
 
 ## Deploy
 
-Copy the files to the server and run `sudo bash install.sh` (env: `DOMAIN`, `PORT`, `APP_DIR`, `CERTBOT_EMAIL`, `NO_TLS=1`).
+Copy the files to the server and run `sudo bash install.sh` (env: `DOMAIN`, `PORT`, `APP_DIR`, `CERT_EMAIL`, `NO_TLS=1`).
 
 ## Optional: basic auth
 
