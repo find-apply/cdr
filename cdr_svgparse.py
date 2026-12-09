@@ -86,7 +86,8 @@ def parse_xhtml(text):
         close, _, tag, rest, selfclose, chars = m.groups()
         if chars is not None:
             if cur_text is not None:
-                cur_text["parts"].append(html.unescape(chars))
+                # cdr2xhtml puts a newline before every tspan's text; drop those, keep spaces
+                cur_text["parts"].append(html.unescape(chars).strip("\r\n"))
             continue
         if tag == "svg":
             if not close:

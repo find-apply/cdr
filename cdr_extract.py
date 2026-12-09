@@ -468,7 +468,8 @@ def extract(src, out_dir, dpi=72, keep_bitmaps=False, font=None, step=2.0):
         mode = "fallback"
         pieces, skipped = fallback_pieces(parsed["texts"], polys, lines)
         notes.append("No CAD 'Piece Name' labels found: pieces were detected from outlines, "
-                     "sizes from nearby size text, and parts named by shape (shape_A, shape_B, ...).")
+                     "sizes from nearby size text, and parts named by shape (shape_A, shape_B, ...). "
+                     "Quantity = number of identical copies of that shape and size found in the file.")
         if skipped:
             notes.append("%d outline(s) without a nearby size label were skipped." % skipped)
 
