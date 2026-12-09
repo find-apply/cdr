@@ -40,6 +40,11 @@ python3 -m venv venv && venv/bin/pip install svgpathtools shapely numpy pillow
 venv/bin/python server.py                # http://127.0.0.1:8000
 ```
 
+## Example files
+
+Put `.cdr` files in `samples/` next to `server.py` (not tracked in git). They appear as one-click
+examples on the page and are **publicly downloadable** at `/samples/<name>`. Results are cached in memory per DPI.
+
 ## Deploy
 
 Copy the files to the server and run `sudo bash install.sh` (env: `DOMAIN`, `PORT`, `APP_DIR`, `CERTBOT_EMAIL`, `NO_TLS=1`).

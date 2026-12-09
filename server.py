@@ -3,7 +3,10 @@
 
 GET  /             -> index.html
 GET  /api/health   -> {"ok": bool}  (cdr2xhtml available)
-POST /api/extract  -> raw .cdr bytes in the body; headers X-Filename (URL-encoded), X-Dpi (36-300)
+GET  /api/samples  -> {"samples": [{name, size}]}  (.cdr files in ./samples)
+GET  /samples/NAME -> sample file bytes
+POST /api/extract  -> raw .cdr bytes in the body; headers X-Filename (URL-encoded), X-Dpi (36-300);
+                      or header X-Sample (URL-encoded sample name) and no body
 """
 import base64
 import io
@@ -20,6 +23,23 @@ from urllib.parse import unquote
 HERE = os.path.dirname(os.path.abspath(__file__))
 MAX_BYTES = 200 * 1024 * 1024
 TIMEOUT_S = 900
+SAMPLES_DIR = os.path.join(HERE, "samples")
+_sample_cache = {}  # (name, dpi, mtime) -> result; samples never change between restarts
+
+
+def list_samples():
+    if not os.path.isdir(SAMPLES_DIR):
+        return []
+    return [{"name": f, "size": os.path.getsize(os.path.join(SAMPLES_DIR, f))}
+            for f in sorted(os.listdir(SAMPLES_DIR)) if f.lower().endswith(".cdr")]
+
+
+def sample_path(name):
+    """Return the path of a sample file, or None if the name is not a listed sample."""
+    name = os.path.basename(unquote(name or ""))
+    if name not in {s["name"] for s in list_samples()}:
+        return None
+    return os.path.join(SAMPLES_DIR, name)
 
 
 def zip_dir(path):
@@ -79,6 +99,14 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/", "/index.html"):
             with open(os.path.join(HERE, "index.html"), "rb") as f:
                 self._send(200, f.read(), "text/html; charset=utf-8")
+        elif path == "/api/samples":
+            self._send(200, {"samples": list_samples()})
+        elif path.startswith("/samples/"):
+            sp = sample_path(path[len("/samples/"):])
+            if not sp:
+                return self._send(404, {"error": "no such sample"})
+            with open(sp, "rb") as f:
+                self._send(200, f.read(), "application/octet-stream")
         elif path == "/api/health":
             self._send(200, {"ok": shutil.which("cdr2xhtml") is not None})
         else:
@@ -88,6 +116,12 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.split("?", 1)[0] != "/api/extract":
             return self._send(404, {"error": "not found"})
         try:
+            dpi = min(300, max(36, int(self.headers.get("X-Dpi") or 72)))
+        except ValueError:
+            dpi = 72
+        if self.headers.get("X-Sample"):
+            return self._extract_sample(self.headers["X-Sample"], dpi)
+        try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = 0
@@ -96,10 +130,6 @@ class Handler(BaseHTTPRequestHandler):
         if length > MAX_BYTES:
             return self._send(413, {"error": "file too large (max 200 MB)"})
         filename = os.path.basename(unquote(self.headers.get("X-Filename") or "upload.cdr"))
-        try:
-            dpi = min(300, max(36, int(self.headers.get("X-Dpi") or 72)))
-        except ValueError:
-            dpi = 72
         data = self.rfile.read(length)
         try:
             result = run_extract(data, filename, dpi)
@@ -108,6 +138,22 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             return self._send(500, {"error": str(e)})
         self._send(200, result)
+
+    def _extract_sample(self, name, dpi):
+        sp = sample_path(name)
+        if not sp:
+            return self._send(404, {"error": "no such sample"})
+        key = (sp, dpi, os.path.getmtime(sp))
+        if key not in _sample_cache:
+            with open(sp, "rb") as f:
+                data = f.read()
+            try:
+                _sample_cache[key] = run_extract(data, os.path.basename(sp), dpi)
+            except subprocess.TimeoutExpired:
+                return self._send(500, {"error": "extraction timed out after %d s" % TIMEOUT_S})
+            except Exception as e:
+                return self._send(500, {"error": str(e)})
+        self._send(200, _sample_cache[key])
 
     def log_message(self, fmt, *args):
         sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))

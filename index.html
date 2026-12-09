@@ -43,6 +43,11 @@
   button { cursor: pointer; }
   button:not(:disabled):hover { border-color: var(--accent); color: var(--accent); }
   button:disabled { opacity: .45; cursor: default; }
+  #examples { margin-top: 14px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  #examples[hidden] { display: none; }
+  #examples .k { color: var(--muted); margin-right: 4px; }
+  #examples button { font-size: 13px; padding: 5px 12px; border-radius: 99px; }
+  #examples button small { color: var(--muted); margin-left: 4px; }
   #status { margin: 16px 0 0; color: var(--muted); min-height: 21px; }
   #status.err { color: var(--sew); }
   .spinner { display: inline-block; width: 12px; height: 12px; border: 2px solid #c4cad6; border-top-color: var(--accent);
@@ -104,6 +109,7 @@
       <button id="dlManifest" disabled>Download manifest.json</button>
     </div>
   </div>
+  <div id="examples" hidden><span class="k">Try an example:</span></div>
   <div id="status"></div>
   <div id="out"></div>
 </main>
@@ -157,6 +163,38 @@ drop.addEventListener("drop", (e) => {
 });
 fileInput.addEventListener("change", () => { if (fileInput.files[0]) handleFile(fileInput.files[0]); fileInput.value = ""; });
 
+// ---------- example files served by the server (./samples)
+async function loadExamples() {
+  if (!location.protocol.startsWith("http")) return;
+  try {
+    const r = await fetch("api/samples", { cache: "no-store" });
+    const { samples } = await r.json();
+    if (!samples?.length) return;
+    const box = $("examples");
+    for (const s of samples) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = s.name.replace(/\.cdr$/i, "");
+      const small = document.createElement("small");
+      small.textContent = (s.size / 1e6).toFixed(1) + " MB";
+      b.appendChild(small);
+      b.addEventListener("click", () => openExample(s));
+      box.appendChild(b);
+    }
+    box.hidden = false;
+  } catch (e) { /* no samples endpoint */ }
+}
+
+async function openExample(s) {
+  if (mode === "full") return handleFile({ name: s.name, size: s.size, sample: true });
+  setStatus(`<span class="spinner"></span>Loading example <b>${esc(s.name)}</b>…`);
+  try {
+    const r = await fetch("samples/" + encodeURIComponent(s.name));
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    handleFile(new File([await r.blob()], s.name));
+  } catch (e) { setStatus("Error: " + esc(e.message || e), true); }
+}
+
 async function handleFile(file) {
   if (!/\.cdr$/i.test(file.name)) return setStatus("Please choose a .cdr file.", true);
   result = null; $("out").innerHTML = ""; $("dlZip").disabled = $("dlManifest").disabled = true;
@@ -170,11 +208,11 @@ async function handleFile(file) {
 // ---------- full mode
 async function runFull(file) {
   const t0 = performance.now();
-  setStatus(`<span class="spinner"></span>Uploading and reading <b>${esc(file.name)}</b> (${(file.size / 1e6).toFixed(1)} MB)… large files can take a minute.`);
-  const r = await fetch("api/extract", {
-    method: "POST", body: file,
-    headers: { "X-Filename": encodeURIComponent(file.name), "X-Dpi": $("dpi").value, "Content-Type": "application/octet-stream" },
-  });
+  setStatus(`<span class="spinner"></span>${file.sample ? "Reading example" : "Uploading and reading"} <b>${esc(file.name)}</b> (${(file.size / 1e6).toFixed(1)} MB)… large files can take a minute.`);
+  const headers = { "X-Dpi": $("dpi").value };
+  if (file.sample) headers["X-Sample"] = encodeURIComponent(file.name);
+  else Object.assign(headers, { "X-Filename": encodeURIComponent(file.name), "Content-Type": "application/octet-stream" });
+  const r = await fetch("api/extract", { method: "POST", body: file.sample ? null : file, headers });
   let j;
   try { j = await r.json(); } catch (e) { throw new Error(`server returned HTTP ${r.status}`); }
   if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
@@ -371,6 +409,7 @@ async function runPreview(file) {
 }
 
 detectMode();
+loadExamples();
 </script>
 </body>
 </html>
