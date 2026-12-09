@@ -80,6 +80,7 @@
   .modal-body { padding: 16px; }
   .modal-body svg { width: 100%; height: 70vh; }
   .thumb { max-width: 100%; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
+  .est { font-size: 11px; color: var(--warn); }
   .hint { color: var(--muted); }
   code { background: #eef0f4; padding: 1px 5px; border-radius: 4px; }
   @media (max-width: 640px) {
@@ -126,9 +127,15 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "
 const SVGNS = "http://www.w3.org/2000/svg";
 const SIZE_ORDER = ["XXS", "XS", "S", "M", "L", "XL", "XXL", "2XL", "XXXL", "3XL", "4XL", "5XL", "6XL"];
 const sizeKey = (s) => {
-  const u = String(s).toUpperCase(), a = { "2XL": "XXL", "3XL": "XXXL" }[u] || u, i = SIZE_ORDER.indexOf(a);
+  // graded-fallback rows: "L–3XL" right after "L", then "ALL", then "unknown"
+  const u = String(s).toUpperCase();
+  if (u.includes("–")) return sizeKey(u.split("–")[0]) + 0.5;
+  if (u === "ALL") return 2000;
+  if (u === "UNKNOWN") return 3000;
+  const a = { "2XL": "XXL", "3XL": "XXXL" }[u] || u, i = SIZE_ORDER.indexOf(a);
   return i >= 0 ? i : (/^\d+$/.test(u) ? 100 + +u : 1000);
 };
+const qtyText = (p) => `×${p.quantity}` + (p.quantity_estimated ? " (est.)" : "");
 let mode = "preview", result = null, piecesById = {};
 
 function setStatus(html, err) { $("status").innerHTML = html; $("status").className = err ? "err" : ""; }
@@ -289,7 +296,8 @@ function renderFull(m) {
         div.appendChild(pieceSvg(p));
         const meta = document.createElement("div");
         meta.className = "meta";
-        meta.innerHTML = `${esc(fmt(p.width_mm))} × ${esc(fmt(p.height_mm))} mm · ×${esc(p.quantity)}<br>
+        meta.innerHTML = `${esc(fmt(p.width_mm))} × ${esc(fmt(p.height_mm))} mm · ${esc(qtyText(p))}<br>
+          ${p.note ? `<span class="est" title="${esc(p.note)}">⚠ check</span><br>` : ""}
           seam ${esc(fmt(p.seam_allowance_mm_median))} mm ·
           <a href="${dataUrl(p, "svg")}" download="${esc(fileBase(p.files.svg))}">SVG</a>
           <a href="${dataUrl(p, "png")}" download="${esc(fileBase(p.files.mask_png))}">PNG</a>`;
@@ -313,7 +321,9 @@ function renderFull(m) {
     const sh = p.shrinkage_candidate;
     return `<tr>
       <td>${esc(p.id)}</td><td>${esc(p.garment)}</td><td>${esc(p.part)}</td><td>${esc(p.size)}</td>
-      <td class="num">${esc(p.quantity)}</td><td>${esc(p.category)}</td>
+      <td>${esc(p.size_method)}${p.note ? `<br><span class="est">⚠ ${esc(p.note)}</span>` : ""}</td>
+      <td class="num">${esc(p.quantity)}${p.quantity_estimated ? ` <span class="est" title="estimate: ${esc(p.instances)} copies in file">est.</span>` : ""}</td>
+      <td>${esc(p.category)}</td>
       <td class="num">${esc(fmt(p.width_mm))}</td><td class="num">${esc(fmt(p.height_mm))}</td>
       <td class="num">${esc(fmt(p.area_cm2))}</td><td class="num">${esc(fmt(p.seam_allowance_mm_median))}</td>
       <td class="num">${esc(p.marks)}</td>
@@ -321,7 +331,7 @@ function renderFull(m) {
       <td><a href="${dataUrl(p, "svg")}" download="${esc(fileBase(p.files.svg))}">SVG</a>
           <a href="${dataUrl(p, "png")}" download="${esc(fileBase(p.files.mask_png))}">PNG</a></td></tr>`;
   }).join("");
-  $("listWrap").innerHTML = `<table><thead><tr><th>ID</th><th>Garment</th><th>Part</th><th>Size</th><th>Qty</th>
+  $("listWrap").innerHTML = `<table><thead><tr><th>ID</th><th>Garment</th><th>Part</th><th>Size</th><th>Size method</th><th>Qty</th>
     <th>Category</th><th>Width mm</th><th>Height mm</th><th>Area cm²</th><th>Seam mm</th><th>Marks</th>
     <th>Shrinkage (candidate)</th><th>Files</th></tr></thead><tbody>${rows}</tbody></table>`;
 }

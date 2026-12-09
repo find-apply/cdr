@@ -27,9 +27,17 @@ mask (SVG + PNG) with its metadata (`manifest.json`, `overview.png`).
 4. **Labelled mode** (CAD labels `Piece Name: garment.part.size`, `Quantity`, `Category`, `Annotation`):
    the two smallest closed outlines (> 500 pt²) around each label are the sew line (smaller) and the
    cut line (larger). Seam allowance is the median distance from 200 points on the cut line to the sew line.
-5. **Fallback mode** (no labels): closed outlines ≥ 40 mm per side that are not nested in a bigger one; the
-   size is the nearest size token within 60 mm; parts are grouped by shape (aspect, fill ratio) into
-   `shape_A`, `shape_B`, …
+5. **Graded fallback** (no CAD labels): top-level closed outlines ≥ 40 mm per side (an inner outline with
+   ≥ 80 % of the area is the sew line) are grouped into piece types by grading (union-find: width/height within
+   one grading step — 26 mm or 6 % — and fill ratio within 0.03). Identical outlines in a type are copies of one
+   variant. Sizes come from the distinct size tokens in the file and are assigned by grading order (area rank),
+   with repeated outlines covering several sizes (`L–3XL`), equal blocks (`S–M`), one outline for all sizes
+   (`ALL`), or nearby size labels. Quantity is an estimate (copies ÷ sizes covered ÷ layout repeat).
+   `--ignore-labels` forces this mode on labelled files, for validation.
+   **Hybrid files** (labelled shirt + unlabelled shorts): labelled mode runs first, then the graded fallback
+   runs on outlines the labels do not explain (not a labelled cut/sew line, not inside a labelled piece, not
+   the same size ±1 mm as one). Mode `cad_labels+graded_fallback`. A single ungraded outline is kept as `ALL`
+   with a "check whether this is a pattern piece" note.
 6. `Annotation: 横:1.5，，直:1.5` is reported as `shrinkage_candidate` (presumed shrinkage %, horizontal/vertical — not confirmed).
 
 ## Run locally

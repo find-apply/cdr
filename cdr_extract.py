@@ -168,13 +168,20 @@ def nearest(items, x, y, layer=None):
 
 
 def size_key(s):
+    """Sort key for sizes; graded-fallback labels "L–3XL" sort after "L", "ALL" after all sizes."""
     u = (s or "").upper()
+    if "–" in u:
+        return size_key(u.split("–")[0])[:2] + (1, u)
+    if u == "ALL":
+        return (3, 0, 0, u)
+    if u == "UNKNOWN":
+        return (4, 0, 0, u)
     u = SIZE_ALIASES.get(u, u)
     if u in SIZE_ORDER:
-        return (0, SIZE_ORDER.index(u), u)
+        return (0, SIZE_ORDER.index(u), 0, u)
     if u.isdigit():
-        return (1, int(u), u)
-    return (2, 0, u)
+        return (1, int(u), 0, u)
+    return (2, 0, 0, u)
 
 
 def safe_name(s):
@@ -236,7 +243,8 @@ def labelled_pieces(labels, polys, lines):
         ann = near("annotation")
         pieces.append({
             "garment": garment, "part": part, "size": size or "?",
-            "quantity": int(qty) if qty else 1,
+            "quantity": int(qty) if qty else 1, "quantity_estimated": False,
+            "size_method": "CAD label",
             "category": cat, "annotation": ann,
             "shrinkage_candidate": parse_shrinkage(ann),
             "_cut": cut_i, "_sew": sew_i, "_layer": lab["layer"],
@@ -247,80 +255,226 @@ def labelled_pieces(labels, polys, lines):
     return pieces
 
 
-def shape_signature(g):
-    minx, miny, maxx, maxy = g.bounds
-    w, h = maxx - minx, maxy - miny
-    return (min(w, h) / max(w, h), g.area / (w * h), w >= h)
+GRADE_STEP_MM = 26.0       # max size-to-size change of a graded piece (or 6 % of the side)
+GRADE_STEP_PCT = 0.06
+FILL_TOL = 0.03            # |Δ area / bbox area| between neighbouring sizes
+SAME_TOL_MM = 0.6          # outlines this close in width and height are copies of one variant
+SEW_MIN_AREA_RATIO = 0.80  # an inner outline this big is the sew line of its outer outline
+NEST_TOL_MM = 0.5
 
 
-def fallback_pieces(texts, polys, lines):
+def norm_size(s):
+    """Fallback-mode size token: upper case, XXL -> 2XL, XXXL -> 3XL."""
+    u = s.strip().upper()
+    return {"XXL": "2XL", "XXXL": "3XL", "XXXXL": "4XL"}.get(u, u)
+
+
+def _range_label(sizes):
+    return sizes[0] if len(sizes) == 1 else "%s–%s" % (sizes[0], sizes[-1])
+
+
+def graded_pieces(texts, polys, lines, exclude=None):
+    """Fallback for files without CAD labels, following the grading of each piece.
+
+    1. top-level closed outlines (min side >= 40 mm); an inner outline with >= 80 % of the
+       area is kept as the sew line
+    2. piece types: union-find over outlines that look like neighbouring graded sizes
+    3. variants: outlines of one type with the same width/height are copies (instances)
+    4. sizes in file = distinct size tokens; a type with k x sizes variants is split into k parts
+    5. variants -> sizes by grading order, repeated outlines covering several sizes, equal
+       blocks, or nearby size labels (see _assign_sizes)
+    exclude(outline) -> bool drops outlines first (hybrid files: those the CAD labels explain).
+    Returns (pieces, sizes_in_file, layout_repeat, skipped).
+    """
     from shapely.geometry import Point
     from shapely.strtree import STRtree
 
-    min_side = FALLBACK_MIN_SIDE_MM / PT_TO_MM
-    big = [i for i, p in enumerate(polys)
-           if min(p["geom"].bounds[2] - p["geom"].bounds[0],
-                  p["geom"].bounds[3] - p["geom"].bounds[1]) >= min_side]
-    big.sort(key=lambda i: -polys[i]["geom"].area)
-    kept = []
-    for i in big:
-        g = polys[i]["geom"]
-        rp = g.representative_point()
-        parent = next((k for k in kept if polys[k]["geom"].contains(rp)
-                       and polys[k]["geom"].area > g.area), None)
-        if parent is None:
-            kept.append(i)
+    k = PT_TO_MM
+    outl = []
+    for idx, p in enumerate(polys):
+        minx, miny, maxx, maxy = p["geom"].bounds
+        w, h = (maxx - minx) * k, (maxy - miny) * k
+        if min(w, h) >= FALLBACK_MIN_SIDE_MM:
+            outl.append({"idx": idx, "g": p["geom"], "w": w, "h": h, "a": p["geom"].area * k * k})
+    if exclude is not None:
+        outl = [o for o in outl if not exclude(o)]
+    if not outl:
+        return [], [], None, 0
+    tree = STRtree([o["g"] for o in outl])
+    nest_buf = NEST_TOL_MM / k
+    top = []
+    for oi, o in enumerate(outl):
+        cands = [outl[j] for j in tree.query(o["g"]) if j != oi and outl[j]["a"] > o["a"]]
+        if not any(q["g"].buffer(nest_buf).contains(o["g"]) for q in cands):
+            top.append(o)
+    for o in top:
+        rp_inner = [outl[j] for j in tree.query(o["g"])
+                    if outl[j] is not o and SEW_MIN_AREA_RATIO * o["a"] < outl[j]["a"] < o["a"]
+                    and o["g"].contains(outl[j]["g"].representative_point())]
+        o["sew"] = max(rp_inner, key=lambda q: q["a"])["idx"] if rp_inner else None
+        o["fill"] = o["a"] / (o["w"] * o["h"])
 
     size_texts = [t for t in texts if SIZE_TOKEN_RE.match(t["text"].strip())]
-    radius = FALLBACK_SIZE_RADIUS_MM / PT_TO_MM
-    tree = STRtree([p["geom"] for p in polys])
-    ltree = STRtree([l["geom"] for l in lines]) if lines else None
-    raw, skipped = [], 0
-    for i in kept:
-        g = polys[i]["geom"]
-        best, bd = None, None
-        for t in size_texts:
-            d = g.distance(Point(t["x"], t["y"]))
-            if d <= radius and (bd is None or d < bd):
-                best, bd = t, d
-        if best is None:
-            skipped += 1
-            continue
-        inner = [k for k in tree.query(g, predicate="contains")
-                 if k != i and polys[k]["geom"].area > MIN_PIECE_AREA_PT2]
-        sew = max(inner, key=lambda k: polys[k]["geom"].area, default=None)
-        raw.append({"_cut": i, "_sew": sew, "size": best["text"].strip().upper(),
-                    "_sig": shape_signature(g), "_layer": polys[i]["layer"]})
+    sizes_in_file = sorted({norm_size(t["text"]) for t in size_texts}, key=size_key)
 
-    # group by shape signature (aspect ratio, fill ratio, orientation)
-    groups = []
-    for r in raw:
-        a, f, o = r["_sig"]
-        for grp in groups:
-            ga, gf, go = grp["sig"]
-            if go == o and abs(ga - a) < 0.08 and abs(gf - f) < 0.04:
-                grp["items"].append(r)
-                break
+    # piece types: union-find, linking outlines one grading step apart
+    parent = list(range(len(top)))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+    for i1, o1 in enumerate(top):
+        for i2 in range(i1 + 1, len(top)):
+            o2 = top[i2]
+            if (abs(o1["w"] - o2["w"]) <= max(GRADE_STEP_MM, GRADE_STEP_PCT * o1["w"])
+                    and abs(o1["h"] - o2["h"]) <= max(GRADE_STEP_MM, GRADE_STEP_PCT * o1["h"])
+                    and abs(o1["fill"] - o2["fill"]) < FILL_TOL):
+                parent[find(i1)] = find(i2)
+    types = {}
+    for i, o in enumerate(top):
+        types.setdefault(find(i), []).append(o)
+    types = sorted(types.values(), key=lambda T: -max(o["a"] for o in T))
+
+    S = len(sizes_in_file)
+    reach = FALLBACK_SIZE_RADIUS_MM / k
+    parts = []  # (part name, variants)
+    for ti, items in enumerate(types):
+        variants = []
+        for o in sorted(items, key=lambda o: o["a"]):
+            for v in variants:
+                if abs(v[0]["w"] - o["w"]) <= SAME_TOL_MM and abs(v[0]["h"] - o["h"]) <= SAME_TOL_MM:
+                    v.append(o)
+                    break
+            else:
+                variants.append([o])
+        variants.sort(key=lambda v: v[0]["a"])
+        name = "shape_" + (chr(65 + ti) if ti < 26 else str(ti))
+        if S > 1 and len(variants) > S and len(variants) % S == 0:
+            # front/back (or left/right) graded together: k variants per size, split by height
+            kk = len(variants) // S
+            groups = [sorted(variants[j * kk:(j + 1) * kk], key=lambda v: v[0]["h"]) for j in range(S)]
+            for c in range(kk):
+                parts.append((name + str(c + 1), [g[c] for g in groups]))
         else:
-            groups.append({"sig": r["_sig"], "items": [r]})
-    groups.sort(key=lambda g: -statistics.mean(polys[r["_cut"]]["geom"].area for r in g["items"]))
+            parts.append((name, variants))
 
+    raw = []
+    for name, variants in parts:
+        assigned, covers, method = _assign_sizes(variants, sizes_in_file, size_texts, reach)
+        for v, size, cover in zip(variants, assigned, covers):
+            o = next((x for x in v if x["sew"] is not None), v[0])  # prefer a copy with a sew line
+            raw.append({"part": name, "size": size, "instances": len(v), "sizes_covered": cover,
+                        "size_method": method, "_cut": o["idx"], "_sew": o["sew"],
+                        "_layer": polys[o["idx"]]["layer"]})
+
+    # a lone outline (one copy, no grading) is usually a frame or annotation box: keep it, flagged,
+    # and keep it out of the layout repeat
+    for r in raw:
+        r["note"] = ("single outline without grading: check whether this is a pattern piece"
+                     if r["size"] == "ALL" and r["instances"] == 1 else None)
+    core = [r for r in raw if not r["note"]] or raw
+    # layout repeat: the largest k dividing every piece's instances per size
+    layout_repeat = 1
+    per_size = [r["instances"] // max(1, r["sizes_covered"]) for r in core]
+    if per_size and min(per_size) > 0:
+        for kk in range(min(per_size), 0, -1):
+            if all(n % kk == 0 for n in per_size):
+                layout_repeat = kk
+                break
+
+    ptree = STRtree([p["geom"] for p in polys])
+    ltree = STRtree([l["geom"] for l in lines]) if lines else None
     pieces = []
-    for gi, grp in enumerate(groups):
-        label = "shape_" + (chr(65 + gi) if gi < 26 else str(gi))
-        by_size = {}
-        for r in grp["items"]:
-            by_size.setdefault(r["size"], []).append(r)
-        for size, items in by_size.items():
-            r = items[0]
-            pieces.append({
-                "garment": None, "part": label, "size": size, "quantity": len(items),
-                "category": None, "annotation": None, "shrinkage_candidate": None,
-                "_cut": r["_cut"], "_sew": r["_sew"], "_layer": r["_layer"],
-                "marks": count_marks(polys[r["_cut"]]["geom"], None, r["_cut"], r["_sew"],
-                                     polys, lines, tree, ltree) if ltree else 0,
-            })
-    return pieces, skipped
+    for r in raw:
+        qty = max(1, round(r["instances"] / max(1, r["sizes_covered"]) / layout_repeat))
+        pieces.append({
+            "garment": None, "part": r["part"], "size": r["size"], "quantity": qty,
+            "quantity_estimated": True, "instances": r["instances"],
+            "sizes_covered": r["sizes_covered"], "size_method": r["size_method"], "note": r["note"],
+            "category": None, "annotation": None, "shrinkage_candidate": None,
+            "_cut": r["_cut"], "_sew": r["_sew"], "_layer": r["_layer"],
+            "marks": count_marks(polys[r["_cut"]]["geom"], None, r["_cut"], r["_sew"],
+                                 polys, lines, ptree, ltree) if ltree else 0,
+        })
+    skipped = len(outl) - len(top)
+    return pieces, sizes_in_file, layout_repeat, skipped
+
+
+def graded_remainder(texts, polys, lines, labelled, tol_mm=1.0):
+    """Hybrid files (a labelled shirt + unlabelled shorts): graded fallback on the outlines the
+    CAD labels do not explain. An outline is explained when it is a labelled piece's cut or sew
+    line, lies inside a labelled piece, or has the same width/height as a labelled piece (a layout
+    or artwork copy). Returns graded_pieces(...) + ({"copies": n, "inside": n},)."""
+    claimed = {i for p in labelled for i in (p["_cut"], p["_sew"]) if i is not None}
+    dims = []
+    for p in labelled:
+        b = polys[p["_cut"]]["geom"].bounds
+        dims.append(((b[2] - b[0]) * PT_TO_MM, (b[3] - b[1]) * PT_TO_MM))
+    outers = [polys[p["_cut"]]["geom"].buffer(NEST_TOL_MM / PT_TO_MM) for p in labelled]
+    absorbed = {"copies": 0, "inside": 0}
+
+    def exclude(o):
+        if o["idx"] in claimed:
+            return True
+        if any(abs(o["w"] - w) <= tol_mm and abs(o["h"] - h) <= tol_mm for w, h in dims):
+            absorbed["copies"] += 1
+            return True
+        if any(G.contains(o["g"]) for G in outers):
+            absorbed["inside"] += 1
+            return True
+        return False
+    return graded_pieces(texts, polys, lines, exclude) + (absorbed,)
+
+
+def _assign_sizes(variants, sizes, size_texts, reach):
+    """Map a part's variants (sorted small -> large) to sizes. Returns (labels, covers, method)."""
+    from shapely.geometry import Point
+
+    n, S = len(variants), len(sizes)
+    if n == 1 and S > 1:
+        return ["ALL"], [S], "one variant for all sizes"
+    if S == 0:
+        return ["unknown"] * n, [1] * n, "no size information"
+    base = min(len(v) for v in variants)
+    cover = [max(1, round(len(v) / base)) for v in variants]
+    # copies are (roughly) multiples of the smallest count: rounding tolerates a few stray copies
+    if 1 < n < S and sum(cover) == S:
+        out, k0 = [], 0
+        for c in cover:
+            out.append(_range_label(sizes[k0:k0 + c]))
+            k0 += c
+        return out, cover, "grading order; a repeated outline covers several sizes"
+    if 1 < n < S and S % n == 0:
+        b = S // n
+        return ([_range_label(sizes[j * b:(j + 1) * b]) for j in range(n)], [b] * n,
+                "grading order; equal size blocks")
+    if n == S:
+        return list(sizes), [1] * n, "grading order (area rank)"
+    # anchor what nearby size labels say, fill the gaps in grading order
+    anchors = {}
+    for vi, v in enumerate(variants):
+        votes = {}
+        for o in v:
+            for t in size_texts:
+                if o["g"].distance(Point(t["x"], t["y"])) <= reach:
+                    s = norm_size(t["text"])
+                    votes[s] = votes.get(s, 0) + 1
+        if votes:
+            anchors[vi] = max(votes, key=votes.get)
+    if not anchors:
+        return ["unknown"] * n, [1] * n, "no size information"
+    assigned = [anchors.get(vi) for vi in range(n)]
+    free = [s for s in sizes if s not in assigned]
+    for vi in range(n):
+        if assigned[vi] is None:
+            prev = max([size_key(assigned[j]) for j in range(vi) if assigned[j]] or [(-1,)])
+            cand = [s for s in free if size_key(s) > prev]
+            assigned[vi] = cand[0] if cand else "unknown"
+            if cand:
+                free.remove(cand[0])
+    return assigned, [1] * n, "size labels + grading order"
 
 
 # ---------------------------------------------------------------- outputs
@@ -434,7 +588,7 @@ def write_overview(pieces, polys, out_path, font_path):
 
 # ---------------------------------------------------------------- main
 
-def extract(src, out_dir, dpi=72, keep_bitmaps=False, font=None, step=2.0):
+def extract(src, out_dir, dpi=72, keep_bitmaps=False, font=None, step=2.0, ignore_labels=False):
     t0 = time.time()
     os.makedirs(os.path.join(out_dir, "pieces"), exist_ok=True)
     notes = []
@@ -460,18 +614,38 @@ def extract(src, out_dir, dpi=72, keep_bitmaps=False, font=None, step=2.0):
     polys, lines = build_shapes(parsed, step)
     labels = classify_texts(parsed["texts"])
 
-    if labels["piece"]:
-        mode = "labelled"
-        pieces = labelled_pieces(labels, polys, lines)
-        skipped = 0
+    absorbed = None
+    labelled = labelled_pieces(labels, polys, lines) if labels["piece"] and not ignore_labels else []
+    if labelled:
+        extra, sizes_in_file, layout_repeat, nested, absorbed = graded_remainder(
+            parsed["texts"], polys, lines, labelled)
+        # write graded sizes the way the CAD labels do (XXL, not 2XL) so they share size rows
+        spell = {norm_size(p["size"]): p["size"] for p in labelled}
+        for p in extra:
+            p["size"] = "–".join(spell.get(x, x) for x in p["size"].split("–"))
+        pieces = labelled + extra
+        mode = "cad_labels+graded_fallback" if extra else "cad_labels"
+        notes.append("Labelled outline copies absorbed: %d (same size as a labelled piece), %d inside a "
+                     "labelled piece." % (absorbed["copies"], absorbed["inside"]))
     else:
-        mode = "fallback"
-        pieces, skipped = fallback_pieces(parsed["texts"], polys, lines)
-        notes.append("No CAD 'Piece Name' labels found: pieces were detected from outlines, "
-                     "sizes from nearby size text, and parts named by shape (shape_A, shape_B, ...). "
-                     "Quantity = number of identical copies of that shape and size found in the file.")
-        if skipped:
-            notes.append("%d outline(s) without a nearby size label were skipped." % skipped)
+        mode = "graded_fallback"
+        extra, sizes_in_file, layout_repeat, nested = graded_pieces(parsed["texts"], polys, lines)
+        pieces = extra
+        if labels["piece"]:
+            notes.append("CAD labels ignored (--ignore-labels).")
+    if extra:
+        notes.append(("Pieces without CAD labels" if labelled else "No CAD 'Piece Name' labels found. Pieces") +
+                     " were grouped by grading (similar outlines one size step apart) and sizes assigned "
+                     "by grading order, checked against the size text in the file (%s). Part names are "
+                     "unknown (shape_A, shape_B, ...)." % (", ".join(sizes_in_file) or "none"))
+        notes.append("Quantity of unlabelled pieces is an estimate: identical copies per size divided by "
+                     "the layout repeat (%d)." % layout_repeat)
+        lone = sum(1 for p in extra if p.get("note"))
+        if lone:
+            notes.append("%d single outline(s) without grading kept as size ALL — check whether they are "
+                         "pattern pieces." % lone)
+        if nested:
+            notes.append("%d inner outline(s) (sew lines or nested shapes) were not counted as pieces." % nested)
 
     pieces.sort(key=lambda p: (str(p["category"] or ""), p["part"], size_key(p["size"])))
     for n, p in enumerate(pieces, 1):
@@ -488,7 +662,8 @@ def extract(src, out_dir, dpi=72, keep_bitmaps=False, font=None, step=2.0):
     write_overview(pieces, polys, os.path.join(out_dir, "overview.png"), font)
 
     seams = [p["seam_allowance_mm_median"] for p in pieces if p["seam_allowance_mm_median"] is not None]
-    keys = ["id", "garment", "part", "size", "quantity", "category", "annotation",
+    keys = ["id", "garment", "part", "size", "size_method", "quantity", "quantity_estimated",
+            "instances", "note", "category", "annotation",
             "shrinkage_candidate", "width_mm", "height_mm", "area_cm2",
             "seam_allowance_mm_median", "marks", "files"]
     manifest = {
@@ -505,11 +680,15 @@ def extract(src, out_dir, dpi=72, keep_bitmaps=False, font=None, step=2.0):
             "paths": len(parsed["paths"]), "texts": len(parsed["texts"]),
             "closed_outlines": len(polys), "open_lines": len(lines),
             "bitmaps_zeroed_bytes": zeroed,
+            "sizes_in_file": sizes_in_file, "layout_repeat": layout_repeat,
+            "inner_outlines_skipped": nested if extra else None,
+            "labelled_pieces": len(labelled), "graded_pieces": len(extra),
+            "absorbed_outlines": absorbed,
             "seconds_cdr2xhtml": round(t_parse - t0, 1),
             "seconds_total": round(time.time() - t0, 1),
         },
         "notes": notes,
-        "pieces": [{k: p[k] for k in keys} for p in pieces],
+        "pieces": [{k: p.get(k) for k in keys} for p in pieces],
     }
     with open(os.path.join(out_dir, "manifest.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=2)
@@ -524,9 +703,11 @@ def main():
     ap.add_argument("--keep-bitmaps", action="store_true",
                     help="do not zero embedded bitmaps (may need many GB of RAM)")
     ap.add_argument("--font", help="TTF/TTC font with CJK glyphs for overview.png")
+    ap.add_argument("--ignore-labels", action="store_true",
+                    help="use the graded fallback even when CAD labels exist (for validation)")
     a = ap.parse_args()
     try:
-        m = extract(a.input, a.out_dir, a.dpi, a.keep_bitmaps, a.font)
+        m = extract(a.input, a.out_dir, a.dpi, a.keep_bitmaps, a.font, ignore_labels=a.ignore_labels)
     except Exception as e:
         log("error: %s" % e)
         sys.exit(1)
